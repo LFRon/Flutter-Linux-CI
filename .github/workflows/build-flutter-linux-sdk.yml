@@ -16,12 +16,21 @@ permissions:
 
 jobs:
   build-linux-sdk:
-    name: Build Linux x64 Flutter SDK
-    runs-on: ubuntu-24.04
+    name: Build Linux ${{ matrix.arch }} Flutter SDK
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     env:
       DEPOT_TOOLS_UPDATE: '0'
       PATCH_FILE: ${{ github.workspace }}/patches/linux-high-refresh.patch
+      TARGET_ARCH: ${{ matrix.arch }}
     defaults:
       run:
         shell: bash
@@ -105,6 +114,7 @@ jobs:
         run: |
           set -euo pipefail
           git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$RUNNER_TEMP/depot_tools"
+          bash "$RUNNER_TEMP/depot_tools/ensure_bootstrap"
           echo "$RUNNER_TEMP/depot_tools" >> "$GITHUB_PATH"
           git config --global user.name "flutter-linux-ci"
           git config --global user.email "flutter-linux-ci@users.noreply.github.com"
@@ -164,7 +174,7 @@ jobs:
           ]
           EOF
 
-          echo "Syncing engine dependencies..."
+          echo "Syncing engine dependencies for $TARGET_ARCH..."
           (cd "$ENGINE" && gclient sync --no-history) > "$WORK/gclient.log" 2>&1 || {
             tail -120 "$WORK/gclient.log"
             exit 1
@@ -172,15 +182,20 @@ jobs:
           echo "Dependencies synced"
 
           cd "$ENGINE/engine/src"
+          extra_gn_args=()
+          if [ "$TARGET_ARCH" = "arm64" ]; then
+            extra_gn_args=(--target-os=linux --linux-cpu=arm64)
+          fi
           for mode in debug profile release; do
             out_dir="host_${mode}_desktop"
-            echo "::group::Build $mode"
+            echo "::group::Build $mode ($TARGET_ARCH)"
             ./flutter/tools/gn \
               --runtime-mode "$mode" \
               --enable-fontconfig \
               --prebuilt-dart-sdk \
               --no-lto \
-              --target-dir "$out_dir"
+              --target-dir "$out_dir" \
+              "${extra_gn_args[@]}"
             if ! ninja -C "out/$out_dir" \
                 flutter/shell/platform/linux:flutter_linux_gtk \
                 > "$WORK/build-$mode.log" 2>&1; then
@@ -189,15 +204,15 @@ jobs:
             fi
             cp "out/$out_dir/libflutter_linux_gtk.so" "$WORK/libs/$mode.so"
             if ! strings "$WORK/libs/$mode.so" | grep -Fq "Failed to notify vsync to Flutter engine"; then
-              echo "Patched vsync marker missing from $mode library"
+              echo "Patched vsync marker missing from $mode library ($TARGET_ARCH)"
               exit 1
             fi
             if ! strings "$WORK/libs/$mode.so" | grep -Fq "notify::refresh-rate"; then
-              echo "Patched refresh-rate marker missing from $mode library"
+              echo "Patched refresh-rate marker missing from $mode library ($TARGET_ARCH)"
               exit 1
             fi
             rm -rf "out/$out_dir"
-            echo "Built $mode library"
+            echo "Built $mode library ($TARGET_ARCH)"
             echo "::endgroup::"
           done
 
@@ -214,7 +229,7 @@ jobs:
           rm -rf "$ENGINE" "$WORK/gclient.log" "$WORK"/build-*.log
           echo "Engine build workspace cleaned"
 
-      - name: Prepare patched Flutter SDK
+      - name: Prepare Flutter SDK base
         env:
           VERSION: ${{ steps.release.outputs.version }}
           ARCHIVE_URL: ${{ steps.release.outputs.archive_url }}
@@ -232,6 +247,57 @@ jobs:
           SDK="$WORK/flutter"
           test -x "$SDK/bin/flutter"
 
+          if [ "$TARGET_ARCH" = "arm64" ]; then
+            echo "Adapting SDK cache to Linux arm64..."
+            ENGINE_VERSION="$(cat "$SDK/bin/cache/engine.stamp")"
+            BASE_URL="https://storage.googleapis.com/flutter_infra_release/flutter/$ENGINE_VERSION"
+
+            rm -rf \
+              "$SDK/bin/cache/artifacts/engine/linux-x64" \
+              "$SDK/bin/cache/artifacts/engine/linux-x64-profile" \
+              "$SDK/bin/cache/artifacts/engine/linux-x64-release" \
+              "$SDK/bin/cache/dart-sdk"
+
+            curl -fL --retry 5 --retry-delay 5 -o "$WORK/dart-sdk-linux-arm64.zip" \
+              "$BASE_URL/dart-sdk-linux-arm64.zip"
+            unzip -q "$WORK/dart-sdk-linux-arm64.zip" -d "$SDK/bin/cache"
+            rm -f "$WORK/dart-sdk-linux-arm64.zip"
+
+            mkdir -p \
+              "$SDK/bin/cache/artifacts/engine/linux-arm64" \
+              "$SDK/bin/cache/artifacts/engine/linux-arm64-profile" \
+              "$SDK/bin/cache/artifacts/engine/linux-arm64-release"
+
+            for spec in \
+              "linux-arm64/artifacts.zip:$SDK/bin/cache/artifacts/engine/linux-arm64" \
+              "linux-arm64/font-subset.zip:$SDK/bin/cache/artifacts/engine/linux-arm64" \
+              "linux-arm64-debug/linux-arm64-flutter-gtk.zip:$SDK/bin/cache/artifacts/engine/linux-arm64" \
+              "linux-arm64-profile/linux-arm64-flutter-gtk.zip:$SDK/bin/cache/artifacts/engine/linux-arm64-profile" \
+              "linux-arm64-release/linux-arm64-flutter-gtk.zip:$SDK/bin/cache/artifacts/engine/linux-arm64-release"; do
+              rel="${spec%%:*}"
+              dest="${spec#*:}"
+              zip_name="$(basename "$rel")"
+              curl -fL --retry 5 --retry-delay 5 -o "$WORK/$zip_name" "$BASE_URL/$rel"
+              unzip -qo "$WORK/$zip_name" -d "$dest"
+              rm -f "$WORK/$zip_name"
+            done
+
+            # Rebuild the flutter tool snapshot with the arm64 Dart SDK.
+            rm -f "$SDK/bin/cache/flutter_tools.snapshot" \
+                  "$SDK/bin/cache/flutter_tools.stamp"
+            FLUTTER_SUPPRESS_ANALYTICS=true "$SDK/bin/flutter" --version
+          fi
+
+          echo "SDK base ready for $TARGET_ARCH"
+
+      - name: Apply patch to SDK and install patched libraries
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/flutter-ci"
+          SDK="$WORK/flutter"
+
           for f in \
             fl_display_monitor.cc \
             fl_display_monitor_test.cc \
@@ -243,21 +309,22 @@ jobs:
           done
 
           install -m 755 "$WORK/libs/debug.so" \
-            "$SDK/bin/cache/artifacts/engine/linux-x64/libflutter_linux_gtk.so"
+            "$SDK/bin/cache/artifacts/engine/linux-$TARGET_ARCH/libflutter_linux_gtk.so"
           install -m 755 "$WORK/libs/profile.so" \
-            "$SDK/bin/cache/artifacts/engine/linux-x64-profile/libflutter_linux_gtk.so"
+            "$SDK/bin/cache/artifacts/engine/linux-$TARGET_ARCH-profile/libflutter_linux_gtk.so"
           install -m 755 "$WORK/libs/release.so" \
-            "$SDK/bin/cache/artifacts/engine/linux-x64-release/libflutter_linux_gtk.so"
+            "$SDK/bin/cache/artifacts/engine/linux-$TARGET_ARCH-release/libflutter_linux_gtk.so"
 
           for lib in \
-            "$SDK/bin/cache/artifacts/engine/linux-x64/libflutter_linux_gtk.so" \
-            "$SDK/bin/cache/artifacts/engine/linux-x64-profile/libflutter_linux_gtk.so" \
-            "$SDK/bin/cache/artifacts/engine/linux-x64-release/libflutter_linux_gtk.so"; do
+            "$SDK/bin/cache/artifacts/engine/linux-$TARGET_ARCH/libflutter_linux_gtk.so" \
+            "$SDK/bin/cache/artifacts/engine/linux-$TARGET_ARCH-profile/libflutter_linux_gtk.so" \
+            "$SDK/bin/cache/artifacts/engine/linux-$TARGET_ARCH-release/libflutter_linux_gtk.so"; do
             strings "$lib" | grep -Fq "Failed to notify vsync to Flutter engine"
+            strings "$lib" | grep -Fq "notify::refresh-rate"
           done
 
           FLUTTER_SUPPRESS_ANALYTICS=true "$SDK/bin/flutter" --version
-          echo "Patched SDK prepared"
+          echo "Patched SDK ready for $TARGET_ARCH"
 
       - name: Package SDK tarball
         env:
@@ -265,16 +332,17 @@ jobs:
         run: |
           set -euo pipefail
           WORK="$RUNNER_TEMP/flutter-ci"
-          NAME="flutter-linux-${VERSION}-stable-high-refresh-linux-x64.tar.gz"
+          NAME="flutter-linux-${VERSION}-stable-high-refresh-linux-${TARGET_ARCH}.tar.gz"
           mkdir -p "$GITHUB_WORKSPACE/dist"
           cd "$WORK"
           tar -czf "$GITHUB_WORKSPACE/dist/$NAME" flutter
           cd "$GITHUB_WORKSPACE/dist"
           sha256sum "$NAME" | tee "$NAME.sha256"
           ls -lh "$NAME"
-          echo "### Flutter Linux SDK artifact" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Flutter Linux $TARGET_ARCH SDK artifact" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "- Flutter version: \`$VERSION\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Architecture: \`$TARGET_ARCH\`" >> "$GITHUB_STEP_SUMMARY"
           echo "- Engine commit: \`${{ steps.release.outputs.hash }}\`" >> "$GITHUB_STEP_SUMMARY"
           echo "- File: \`$NAME\`" >> "$GITHUB_STEP_SUMMARY"
           echo "- SHA256: \`$(cut -d' ' -f1 "$NAME.sha256")\`" >> "$GITHUB_STEP_SUMMARY"
