@@ -1,0 +1,295 @@
+name: Build Flutter Linux SDK (High Refresh)
+
+# Manual trigger only. This workflow is intentionally not wired to push,
+# pull_request, schedule, or any other automatic event.
+on:
+  workflow_dispatch:
+    inputs:
+      flutter_version:
+        description: 'Flutter stable version to build (e.g. 3.50.4), or latest'
+        required: false
+        default: 'latest'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux-sdk:
+    name: Build Linux x64 Flutter SDK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      DEPOT_TOOLS_UPDATE: '0'
+      PATCH_FILE: ${{ github.workspace }}/patches/linux-high-refresh.patch
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Free disk space on runner
+        run: |
+          set -euo pipefail
+          echo "Disk before cleanup:"
+          df -h /
+          # The standard public runner has a 14 GB SSD. Engine dependencies
+          # plus build outputs need substantially more headroom than that.
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/share/boost \
+            /usr/share/swift \
+            /opt/microsoft \
+            /opt/hostedtoolcache/CodeQL \
+            /opt/hostedtoolcache/go \
+            /opt/hostedtoolcache/Ruby \
+            /opt/hostedtoolcache/PyPy || true
+          sudo apt-get clean || true
+          sudo rm -rf /var/lib/apt/lists/* || true
+          docker system prune -af --volumes || true
+          sudo swapoff -a || true
+          sudo rm -f /mnt/swapfile || true
+          echo "Disk after cleanup:"
+          df -h /
+          avail_gb=$(df --output=avail -BG / | tail -1 | tr -dc '0-9')
+          if [ "${avail_gb:-0}" -lt 18 ]; then
+            echo "Not enough free disk space after cleanup: ${avail_gb}GB available"
+            exit 1
+          fi
+
+      - name: Checkout CI repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Resolve latest stable Flutter release
+        id: release
+        env:
+          FLUTTER_VERSION_INPUT: ${{ inputs.flutter_version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import os
+          import urllib.request
+
+          want = (os.environ.get("FLUTTER_VERSION_INPUT") or "latest").strip()
+          url = "https://storage.googleapis.com/flutter_infra_release/releases/releases_linux.json"
+          with urllib.request.urlopen(url) as response:
+              data = json.load(response)
+
+          stable_hash = data["current_release"]["stable"]
+          if want in ("", "latest"):
+              matches = [
+                  r for r in data["releases"]
+                  if r.get("hash") == stable_hash and r.get("channel") == "stable"
+              ]
+          else:
+              matches = [
+                  r for r in data["releases"]
+                  if r.get("version") == want and r.get("channel") == "stable"
+              ]
+
+          if not matches:
+              raise SystemExit(f"Flutter stable release not found: {want}")
+
+          release = matches[0]
+          print(f"version={release['version']}")
+          print(f"hash={release['hash']}")
+          print(f"archive_url={data['base_url']}/{release['archive']}")
+          print(f"archive_sha256={release['sha256']}")
+          PY
+          echo "Resolved Flutter ${{ steps.release.outputs.version }} (${{ steps.release.outputs.hash }})"
+          echo "Archive: ${{ steps.release.outputs.archive_url }}"
+
+      - name: Install depot_tools
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$RUNNER_TEMP/depot_tools"
+          echo "$RUNNER_TEMP/depot_tools" >> "$GITHUB_PATH"
+          git config --global user.name "flutter-linux-ci"
+          git config --global user.email "flutter-linux-ci@users.noreply.github.com"
+
+      - name: Build patched Linux engine libraries
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          RELEASE_HASH: ${{ steps.release.outputs.hash }}
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/flutter-ci"
+          ENGINE="$WORK/engine-build"
+          rm -rf "$WORK"
+          mkdir -p "$WORK/libs" "$WORK/patched-src"
+
+          if ! git clone --depth 1 --branch "$VERSION" \
+              https://github.com/flutter/flutter.git "$ENGINE"; then
+            echo "Tag clone failed; fetching release hash directly"
+            rm -rf "$ENGINE"
+            mkdir -p "$ENGINE"
+            git -C "$ENGINE" init
+            git -C "$ENGINE" remote add origin https://github.com/flutter/flutter.git
+            git -C "$ENGINE" fetch --depth 1 origin "$RELEASE_HASH"
+            git -C "$ENGINE" checkout --detach FETCH_HEAD
+          fi
+
+          actual_hash="$(git -C "$ENGINE" rev-parse HEAD)"
+          if [ "$actual_hash" != "$RELEASE_HASH" ]; then
+            echo "Release hash mismatch: got $actual_hash, expected $RELEASE_HASH"
+            exit 1
+          fi
+          echo "Checked out Flutter $VERSION at $actual_hash"
+
+          git -C "$ENGINE" apply --check "$PATCH_FILE"
+          git -C "$ENGINE" apply "$PATCH_FILE"
+          echo "Applied high-refresh patch"
+
+          cat > "$ENGINE/.gclient" <<'EOF'
+          solutions = [
+            {
+              "custom_deps": {},
+              "deps_file": "DEPS",
+              "managed": False,
+              "name": ".",
+              "safesync_url": "",
+              "url": "https://github.com/flutter/flutter.git",
+              "custom_vars": {
+                "download_android_deps": False,
+                "download_fuchsia_deps": False,
+                "download_windows_deps": False,
+                "download_emsdk": False,
+                "download_esbuild": False,
+                "setup_githooks": False,
+                "checkout_llvm": False,
+              },
+            },
+          ]
+          EOF
+
+          echo "Syncing engine dependencies..."
+          (cd "$ENGINE" && gclient sync --no-history) > "$WORK/gclient.log" 2>&1 || {
+            tail -120 "$WORK/gclient.log"
+            exit 1
+          }
+          echo "Dependencies synced"
+
+          cd "$ENGINE/engine/src"
+          for mode in debug profile release; do
+            out_dir="host_${mode}_desktop"
+            echo "::group::Build $mode"
+            ./flutter/tools/gn \
+              --runtime-mode "$mode" \
+              --enable-fontconfig \
+              --prebuilt-dart-sdk \
+              --no-lto \
+              --target-dir "$out_dir"
+            if ! ninja -C "out/$out_dir" \
+                flutter/shell/platform/linux:flutter_linux_gtk \
+                > "$WORK/build-$mode.log" 2>&1; then
+              tail -120 "$WORK/build-$mode.log"
+              exit 1
+            fi
+            cp "out/$out_dir/libflutter_linux_gtk.so" "$WORK/libs/$mode.so"
+            if ! strings "$WORK/libs/$mode.so" | grep -Fq "Failed to notify vsync to Flutter engine"; then
+              echo "Patched vsync marker missing from $mode library"
+              exit 1
+            fi
+            if ! strings "$WORK/libs/$mode.so" | grep -Fq "notify::refresh-rate"; then
+              echo "Patched refresh-rate marker missing from $mode library"
+              exit 1
+            fi
+            rm -rf "out/$out_dir"
+            echo "Built $mode library"
+            echo "::endgroup::"
+          done
+
+          for f in \
+            fl_display_monitor.cc \
+            fl_display_monitor_test.cc \
+            fl_engine.cc \
+            fl_engine_test.cc \
+            testing/mock_gtk.cc; do
+            mkdir -p "$WORK/patched-src/$(dirname "$f")"
+            cp "$ENGINE/engine/src/flutter/shell/platform/linux/$f" "$WORK/patched-src/$f"
+          done
+
+          rm -rf "$ENGINE" "$WORK/gclient.log" "$WORK"/build-*.log
+          echo "Engine build workspace cleaned"
+
+      - name: Prepare patched Flutter SDK
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          ARCHIVE_URL: ${{ steps.release.outputs.archive_url }}
+          ARCHIVE_SHA256: ${{ steps.release.outputs.archive_sha256 }}
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/flutter-ci"
+          cd "$WORK"
+
+          curl -fL --retry 5 --retry-delay 5 -o flutter-sdk.tar.xz "$ARCHIVE_URL"
+          echo "$ARCHIVE_SHA256  flutter-sdk.tar.xz" | sha256sum -c -
+          tar -xJf flutter-sdk.tar.xz
+          rm -f flutter-sdk.tar.xz
+
+          SDK="$WORK/flutter"
+          test -x "$SDK/bin/flutter"
+
+          for f in \
+            fl_display_monitor.cc \
+            fl_display_monitor_test.cc \
+            fl_engine.cc \
+            fl_engine_test.cc \
+            testing/mock_gtk.cc; do
+            install -m 644 "$WORK/patched-src/$f" \
+              "$SDK/engine/src/flutter/shell/platform/linux/$f"
+          done
+
+          install -m 755 "$WORK/libs/debug.so" \
+            "$SDK/bin/cache/artifacts/engine/linux-x64/libflutter_linux_gtk.so"
+          install -m 755 "$WORK/libs/profile.so" \
+            "$SDK/bin/cache/artifacts/engine/linux-x64-profile/libflutter_linux_gtk.so"
+          install -m 755 "$WORK/libs/release.so" \
+            "$SDK/bin/cache/artifacts/engine/linux-x64-release/libflutter_linux_gtk.so"
+
+          for lib in \
+            "$SDK/bin/cache/artifacts/engine/linux-x64/libflutter_linux_gtk.so" \
+            "$SDK/bin/cache/artifacts/engine/linux-x64-profile/libflutter_linux_gtk.so" \
+            "$SDK/bin/cache/artifacts/engine/linux-x64-release/libflutter_linux_gtk.so"; do
+            strings "$lib" | grep -Fq "Failed to notify vsync to Flutter engine"
+          done
+
+          FLUTTER_SUPPRESS_ANALYTICS=true "$SDK/bin/flutter" --version
+          echo "Patched SDK prepared"
+
+      - name: Package SDK tarball
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/flutter-ci"
+          NAME="flutter-linux-${VERSION}-stable-high-refresh-linux-x64.tar.gz"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cd "$WORK"
+          tar -czf "$GITHUB_WORKSPACE/dist/$NAME" flutter
+          cd "$GITHUB_WORKSPACE/dist"
+          sha256sum "$NAME" | tee "$NAME.sha256"
+          ls -lh "$NAME"
+          echo "### Flutter Linux SDK artifact" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Flutter version: \`$VERSION\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Engine commit: \`${{ steps.release.outputs.hash }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- File: \`$NAME\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- SHA256: \`$(cut -d' ' -f1 "$NAME.sha256")\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload SDK artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: dist/*.tar.gz
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Clean up temporary files
+        if: always()
+        run: |
+          set +e
+          rm -rf "$RUNNER_TEMP/flutter-ci" "$RUNNER_TEMP/depot_tools" "$GITHUB_WORKSPACE/dist"
+          df -h /
