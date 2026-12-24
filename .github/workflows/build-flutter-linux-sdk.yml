@@ -260,7 +260,7 @@ jobs:
 
             curl -fL --retry 5 --retry-delay 5 -o "$WORK/dart-sdk-linux-arm64.zip" \
               "$BASE_URL/dart-sdk-linux-arm64.zip"
-            unzip -q "$WORK/dart-sdk-linux-arm64.zip" -d "$SDK/bin/cache"
+            unzip -qo "$WORK/dart-sdk-linux-arm64.zip" -d "$SDK/bin/cache"
             rm -f "$WORK/dart-sdk-linux-arm64.zip"
 
             mkdir -p \
